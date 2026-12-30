@@ -3,6 +3,9 @@ import { createServer } from 'node:http';
 const PORT = parseInt(process.env.PROXY_PORT || '3456', 10);
 const ANTHROPIC_API_KEY = (process.env.ANTHROPIC_API_KEY || '').trim();
 const DEEPSEEK_API_KEY = (process.env.DEEPSEEK_API_KEY || '').trim();
+const CHEAPER_INFERENCE_API_KEY = (process.env.CHEAPER_INFERENCE_API_KEY || '').trim();
+const CHEAPER_INFERENCE_MODEL = (process.env.CC_PROXY_CHEAPER_INFERENCE_MODEL || '').trim();
+const CHEAPER_INFERENCE_ENABLED = Boolean(CHEAPER_INFERENCE_API_KEY && CHEAPER_INFERENCE_MODEL);
 const REQUEST_TIMEOUT_MS = parseInt(process.env.REQUEST_TIMEOUT_MS || '300000', 10);
 const MAX_BODY_SIZE = parseInt(process.env.MAX_BODY_SIZE_MB || '10', 10) * 1024 * 1024;
 
@@ -42,6 +45,17 @@ const DEEPSEEK_MODELS = [
   { id: 'deepseek-v4-flash', type: 'model', display_name: 'DeepSeek V4 Flash', created_at: '2026-01-01T00:00:00Z' },
 ];
 
+// Only mixed clients see the alias. A gateway model can have the same
+// name as an existing upstream model, so keep its ID out of routing.
+const MIXED_MODELS = [...DEEPSEEK_MODELS];
+if (CHEAPER_INFERENCE_ENABLED) {
+  MIXED_MODELS.push({
+    id: 'cheaper-inference', type: 'model',
+    display_name: `Cheaper Inference (${CHEAPER_INFERENCE_MODEL})`,
+    created_at: new Date().toISOString(),
+  });
+}
+
 function isDeepSeekOnly(req) {
   return req.headers.authorization === `Bearer ${DEEPSEEK_ONLY_TOKEN}`
     || req.headers['x-api-key'] === DEEPSEEK_ONLY_TOKEN;
@@ -60,6 +74,7 @@ function resolveModel(model) {
 function routeRequest(model) {
   // Strip Claude Code [1m] suffix before routing (safety net)
   const cleanModel = model?.replace(/\[1m\]$/, '');
+  if (cleanModel === 'cheaper-inference' && CHEAPER_INFERENCE_ENABLED) return 'cheaper-inference';
   if (cleanModel && cleanModel.includes('deepseek')) return 'deepseek';
   if (cleanModel && cleanModel.includes('claude')) return 'anthropic';
   return null;
@@ -130,6 +145,9 @@ function fixSchemaPatterns(parsed) {
 function getUpstreamConfig(route, query, countTokens) {
   // /v1/messages/count_tokens goes to each upstream's own counter.
   const suffix = countTokens ? '/count_tokens' : '';
+  if (route === 'cheaper-inference') {
+    return { url: 'https://api.cheaperinference.com/v1/messages' + suffix, key: CHEAPER_INFERENCE_API_KEY };
+  }
   if (route === 'deepseek') {
     // DeepSeek ignores beta features — strip query string to avoid confusing their parser
     return { url: DEEPSEEK_URL + suffix, key: DEEPSEEK_API_KEY };
@@ -189,20 +207,18 @@ async function proxyRequest(req, res) {
   }
   const model = parsed.model;
   const route = routeRequest(model);
-  if (!route) {
+  if (!route || (deepseekOnly && route === 'cheaper-inference')) {
     res.writeHead(400, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ error: `unsupported model: ${model}` }));
     return;
   }
 
-  // Anthropic requires max_tokens; DeepSeek's API does not.
-  // When Claude Code targets a DeepSeek model it may omit max_tokens.
-  // If the proxy routes that request to Anthropic instead, inject a default.
-  // Token counts take no max_tokens.
-  if (route === 'anthropic' && !countTokens && typeof parsed.max_tokens !== 'number') {
-    parsed.max_tokens = 4096;
-    body = Buffer.from(JSON.stringify(parsed));
-  }
+  // Substitute only after routing, so a gateway model won't be redirected
+  // by the normal Sonnet/Haiku rules. Counts never need a token budget.
+  if (route === 'cheaper-inference') parsed.model = CHEAPER_INFERENCE_MODEL;
+  const needsBudget = route !== 'deepseek' && !countTokens && typeof parsed.max_tokens !== 'number';
+  if (needsBudget) parsed.max_tokens = 4096;
+  if (needsBudget || route === 'cheaper-inference') body = Buffer.from(JSON.stringify(parsed));
 
   if (route === 'deepseek' && normalizeToolAdditions(parsed)) {
     console.log(`${ts()} [normalize] rewrote tool_addition blocks for DeepSeek`);
@@ -218,7 +234,11 @@ async function proxyRequest(req, res) {
   const upstream = getUpstreamConfig(route, query, countTokens);
 
   const headers = {};
-  if (route === 'deepseek') {
+  if (route === 'cheaper-inference') {
+    headers['content-type'] = 'application/json';
+    headers['anthropic-version'] = '2023-06-01';
+    headers['x-api-key'] = upstream.key;
+  } else if (route === 'deepseek') {
     // DeepSeek: minimal headers only — health check proves this works.
     // Forwarding client headers risks leaking subscription tokens (causes 401).
     headers['content-type'] = 'application/json';
@@ -261,6 +281,7 @@ async function proxyRequest(req, res) {
   try {
     upstreamRes = await fetch(upstream.url, {
       method: 'POST',
+      redirect: route === 'cheaper-inference' ? 'error' : 'follow',
       headers,
       body,
       signal: controller.signal,
@@ -284,7 +305,7 @@ async function proxyRequest(req, res) {
     }
     res.end();
 
-    if (upstreamRes.status >= 400) {
+    if (upstreamRes.status >= 400 && route !== 'cheaper-inference') {
       log(route, model, `status=${upstreamRes.status} body=${Buffer.concat(errPreview).toString().slice(0, 500)}`);
     } else {
       log(route, model, `status=${upstreamRes.status}`);
@@ -445,14 +466,11 @@ async function proxyModels(req, res) {
       return;
     }
 
-    // Inject DeepSeek models. Dedupe by id so a model the upstream already
-    // lists is never duplicated.
-    const injectedModels = DEEPSEEK_MODELS;
-
+    // Dedupe local models by id so an upstream entry is never duplicated.
     const list = Array.isArray(data.data) ? data.data : (Array.isArray(data) ? data : null);
     if (list) {
       const existing = new Set(list.map((m) => m && m.id));
-      for (const m of injectedModels) {
+      for (const m of MIXED_MODELS) {
         if (!existing.has(m.id)) list.push(m);
       }
     }
@@ -463,7 +481,7 @@ async function proxyModels(req, res) {
       'Content-Length': Buffer.byteLength(modified).toString(),
     });
     res.end(modified);
-    console.log(`[models] injected up to ${injectedModels.length} DeepSeek models`);
+    console.log(`[models] injected up to ${MIXED_MODELS.length} local models`);
   } catch (err) {
     if (err.name === 'AbortError') {
       res.writeHead(504, { 'Content-Type': 'application/json' });
@@ -481,7 +499,7 @@ async function proxyModels(req, res) {
   }
 }
 
-const server = createServer((req, res) => {
+export const server = createServer((req, res) => {
   if (!req.url.startsWith('/v1/')) {
     res.writeHead(404, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ error: 'not found' }));

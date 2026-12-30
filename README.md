@@ -16,6 +16,8 @@ Claude Code
     ▼
 cc-proxy (localhost:3456)
     │
+    ├─ "cheaper-inference" (opt-in) ──► api.cheaperinference.com
+    │
     ├─ model matches "deepseek" ──► api.deepseek.com/anthropic
     │
     ├─ model matches "claude"   ──► api.anthropic.com
@@ -89,6 +91,8 @@ claude
 |----------|---------|-------------|
 | `DEEPSEEK_API_KEY` | — | DeepSeek API key (required) |
 | `ANTHROPIC_API_KEY` | — | Anthropic API key (optional — subscription token forwarded if omitted) |
+| `CHEAPER_INFERENCE_API_KEY` | — | Separate key for the optional Cheaper Inference route |
+| `CC_PROXY_CHEAPER_INFERENCE_MODEL` | — | Messages-compatible model ID for the `cheaper-inference` alias |
 | `PROXY_PORT` | `3456` | Proxy listen port |
 | `REQUEST_TIMEOUT_MS` | `300000` | Upstream request timeout (5 min) |
 | `MAX_BODY_SIZE_MB` | `10` | Max request body size |
@@ -96,12 +100,27 @@ claude
 | `DEEPSEEK_UPSTREAM_URL` | `https://api.deepseek.com/anthropic/v1/messages` | DeepSeek endpoint |
 | `ANTHROPIC_BASE_URL_OVERRIDE` | `https://api.anthropic.com` | Base URL for non-messages endpoints |
 
+### Optional Cheaper Inference route
+
+To use one additional model in mixed mode, set both variables in the **proxy process**
+before starting it. Keep the existing DeepSeek configuration. Choose a model that supports
+[`/v1/messages`](https://www.cheaperinference.com/docs), for example
+`CC_PROXY_CHEAPER_INFERENCE_MODEL=claude-haiku-4.5`. Keep `CHEAPER_INFERENCE_API_KEY`
+on the proxy. Restart a running proxy to pick up changes.
+
+Select `cheaper-inference` as the model in your client. Only that alias sends messages
+and token counts to Cheaper Inference, using its own key. Usage can incur charges.
+The alias appears in mixed-mode model listings only when both settings are present.
+It bypasses the Sonnet/Haiku substitutions, so regular Claude and DeepSeek IDs keep
+their existing routes. DeepSeek-only clients cannot select the alias.
+
 ### Custom routing rules
 
 The routing function is in `server.js`:
 
 ```js
 function routeRequest(model) {
+  if (model === 'cheaper-inference' && CHEAPER_INFERENCE_ENABLED) return 'cheaper-inference';
   if (model && model.includes('deepseek')) return 'deepseek';
   if (model && model.includes('claude'))   return 'anthropic';
   return null;
@@ -248,7 +267,7 @@ Pull requests welcome.
 npm test    # from the repo folder; elsewhere use: npm --prefix <repo> test
 ```
 
-Tests cover model routing, auth header correctness, model injection, passthrough mode, DeepSeek tool-addition rewriting, and error handling. Mock upstreams simulate Anthropic and DeepSeek. Run them from the repo folder: the proxy is spawned as `node server.js` relative to the working directory.
+Tests cover model routing, auth header correctness, model injection, passthrough mode, DeepSeek tool-addition rewriting, and error handling. Mock upstreams simulate Anthropic, DeepSeek and Cheaper Inference. Run them from the repo folder: the proxy is spawned as `node server.js` relative to the working directory.
 
 ## License
 
